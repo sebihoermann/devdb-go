@@ -23,11 +23,13 @@ Usage:
 
 Exit codes: 0 clean, 1 dead verbs found, 2 usage error.
 
-The OpenClaw adapter is resolved deterministically: --openclaw-bin wins,
-otherwise it is built from ./cmd/devdb-openclaw, and a sibling of --bin is
-the last resort. An unresolvable adapter is reported as a warning instead of
-being silently skipped, because a gate whose verdict depends on install
-layout cannot be trusted.
+Both binaries are resolved deterministically, because a gate whose verdict
+depends on the install layout cannot be trusted. The main binary: --bin
+wins, otherwise it is built from ./cmd/devdb, and `devdb` on PATH is the
+last resort. The OpenClaw adapter: --openclaw-bin wins, otherwise it is
+built from ./cmd/devdb-openclaw, and a sibling of the main binary is the
+last resort. An unresolvable adapter is reported as a warning instead of
+being silently skipped, for the same reason.
 """
 
 from __future__ import annotations
@@ -90,6 +92,52 @@ def run(binary: str, args: list[str]) -> str:
     return proc.stdout + proc.stderr
 
 
+def resolve_main(
+    binaries: list[str], root: Path
+) -> tuple[list[str], str]:
+    """Return the main binaries to walk plus a note explaining their origin.
+
+    The main binary used to be resolved as the bare name `devdb`, which
+    subprocess looked up on PATH. That made the gate's verdict depend on
+    the install layout: it passed on a machine that had devdb installed and
+    died with FileNotFoundError on a machine that did not — a CI runner,
+    where the lint step ran before any binary was built. A gate whose
+    verdict flips on directory contents is a gate nobody can trust, so the
+    main binary is now resolved in a deterministic order:
+
+      1. `--bin PATH` — the operator's explicit answer, always used.
+      2. build it from ./cmd/devdb into a temp dir — the repo is the source
+         of truth, so the lint always checks the verbs the tree really has.
+      3. `devdb` on PATH — last resort, for environments where Go is
+         unavailable.
+
+    A path that cannot be used is reported rather than skipped, so an
+    operator who points at a stale binary hears about it instead of
+    silently losing coverage.
+    """
+    if binaries:
+        for path in binaries:
+            if not Path(path).exists():
+                raise SystemExit(
+                    f"error: --bin {path} does not exist; the verbs in the "
+                    "docs would be silently unchecked"
+                )
+        return list(binaries), "--bin " + ", ".join(binaries)
+
+    built = build_devdb(root)
+    if built:
+        return [built], "built from ./cmd/devdb"
+
+    found = shutil.which("devdb")
+    if found:
+        return [found], f"PATH ({found})"
+
+    raise SystemExit(
+        "error: no devdb binary to walk: pass --bin PATH, or install Go so "
+        "the lint can build ./cmd/devdb"
+    )
+
+
 def resolve_openclaw(
     binaries: list[str], explicit: str | None, root: Path
 ) -> tuple[list[str], str | None]:
@@ -131,6 +179,34 @@ def resolve_openclaw(
     return binaries, "unresolved"
 
 
+def build_devdb(root: Path) -> str | None:
+    """Build the main binary into a temp dir, or return None when Go is absent.
+
+    The main binary used to be resolved as the bare name `devdb`, i.e. taken
+    from PATH. On a clean machine — a CI runner, where nothing is installed —
+    that resolution raised FileNotFoundError and the gate could not run at
+    all, while the same command passed locally only because devdb happened to
+    be installed. Building from the tree removes that dependency: the lint
+    always checks the verbs of the source it ships with.
+
+    The build runs with `go build -C <root>` and a temp working directory, so
+    the linker stages its output inside a directory this script owns instead
+    of leaving a stray binary in the repo root. internal/cli/doc_verb_lint_test.go
+    builds the same way, so the repo suite and this script agree.
+    """
+    if shutil.which("go") is None:
+        return None
+    work = Path(tempfile.mkdtemp(prefix="doclint-build-"))
+    out = work / "devdb"
+    proc = subprocess.run(
+        ["go", "build", "-C", str(root), "-o", str(out), "./cmd/devdb"],
+        capture_output=True,
+        text=True,
+        cwd=work,
+    )
+    return str(out) if proc.returncode == 0 and out.exists() else None
+
+
 def build_openclaw(root: Path) -> str | None:
     """Build the adapter into a temp dir, or return None when Go is absent.
 
@@ -139,17 +215,21 @@ def build_openclaw(root: Path) -> str | None:
     means. Building is what makes the default invocation correct on a machine
     that has neither binary installed.
 
-    The build runs with cwd=root so `./cmd/devdb-openclaw` resolves against
-    the repo the docs belong to, not the directory the lint was invoked from.
+    The build runs with `go build -C <root>` and a temp working directory:
+    the package path resolves against the repo the docs belong to, not the
+    directory the lint was invoked from, and the linker stages its output
+    inside a directory this script owns instead of leaving a stray binary in
+    the repo root.
     """
     if shutil.which("go") is None:
         return None
-    out = Path(tempfile.mkdtemp(prefix="doclint-openclaw-")) / "devdb-openclaw"
+    work = Path(tempfile.mkdtemp(prefix="doclint-openclaw-"))
+    out = work / "devdb-openclaw"
     proc = subprocess.run(
-        ["go", "build", "-o", str(out), "./cmd/devdb-openclaw"],
+        ["go", "build", "-C", str(root), "-o", str(out), "./cmd/devdb-openclaw"],
         capture_output=True,
         text=True,
-        cwd=root,
+        cwd=work,
     )
     return str(out) if proc.returncode == 0 and out.exists() else None
 
@@ -295,7 +375,10 @@ def main() -> int:
 
     root = Path(args.root).resolve()
     skips = DEFAULT_SKIPS | set(args.skip_path)
-    binaries = args.bin or ["devdb"]
+    # The main binary is resolved explicitly (see resolve_main): the lint
+    # used to look up a bare "devdb" on PATH, so it passed on a machine that
+    # had devdb installed and failed on one that did not.
+    binaries, main_origin = resolve_main(args.bin, root)
     # The OpenClaw adapter ships its own binary and the docs name its verbs, so
     # walk it too. Resolution is explicit (see resolve_openclaw) because a
     # verdict that depends on where the binary happens to be installed cannot
@@ -340,6 +423,7 @@ def main() -> int:
             print(f"  {d}")
         return 1
     print(f"ok: every devdb verb named in the docs resolves ({checked} invocations checked)")
+    print(f"main binary checked via: {main_origin}")
     if origin != "unresolved":
         print(f"adapter verbs checked via: {origin}")
     else:

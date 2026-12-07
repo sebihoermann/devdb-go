@@ -84,6 +84,83 @@ func runLint(t *testing.T, root string, args ...string) (string, int) {
 	return string(out), 0
 }
 
+// The defect this guards against: scripts/doc-verb-lint.py resolved the
+// main binary as the bare name "devdb", i.e. by looking it up on PATH. The
+// lint step of CI runs on a clean runner, where nothing is installed and the
+// binary is only built in a LATER step of the same workflow, so the lookup
+// raised FileNotFoundError and the gate could not run at all. The same
+// command passed locally only because devdb happened to be installed on the
+// machine that ran it — a gate whose verdict flips on PATH contents is a
+// gate nobody can trust.
+//
+// The script now resolves the main binary deterministically: --bin wins,
+// then a build from ./cmd/devdb, then PATH as the last resort. This test
+// reproduces the runner's environment — a PATH with the whole toolchain
+// but no devdb anywhere — and asserts the default invocation still works.
+func TestDocVerbLintRunsWithoutDevdbOnPath(t *testing.T) {
+	root := moduleRoot(t)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command("python3", filepath.Join(root, "scripts", "doc-verb-lint.py"))
+	cmd.Dir = root
+	cmd.Env = envWithPathWithoutDevdb(t)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("lint must exit 0 with no devdb on PATH, got %d\n%s", ee.ExitCode(), out)
+		}
+		t.Fatalf("run lint: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "every devdb verb named in the docs resolves") {
+		t.Fatalf("expected the ok line, got:\n%s", out)
+	}
+	// The resolution must be reported, not merely succeed: a silent fallback
+	// to some other binary would hide the very dependency this test removes.
+	if !strings.Contains(string(out), "main binary checked via: built from ./cmd/devdb") {
+		t.Fatalf("expected the main binary to be built from source, got:\n%s", out)
+	}
+}
+
+// envWithPathWithoutDevdb returns an environment whose PATH contains every
+// tool the lint needs — go, git, python3 and the C toolchain — but no
+// devdb and no devdb-openclaw. Every entry of the current PATH is symlinked
+// into a fresh directory so the test does not depend on where the tools
+// live, and so a devdb installed anywhere on the machine cannot satisfy the
+// lint by accident.
+func envWithPathWithoutDevdb(t *testing.T) []string {
+	t.Helper()
+	farm := t.TempDir()
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "devdb" || name == "devdb-openclaw" {
+				continue
+			}
+			link := filepath.Join(farm, name)
+			if _, err := os.Lstat(link); err == nil {
+				continue
+			}
+			_ = os.Symlink(filepath.Join(dir, name), link)
+		}
+	}
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		// The inherited PATH must go: the last assignment wins only on some
+		// platforms, so leaving it in place could restore the devdb this
+		// test removes.
+		if strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "PATH="+farm)
+}
+
 // The defect this guards against: scripts/doc-verb-lint.py used to discover
 // devdb-openclaw as a *sibling* of the binary under lint and only walked it
 // when that file happened to exist. Whether a doc's verb resolved therefore
